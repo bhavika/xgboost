@@ -8,6 +8,7 @@
 #include <cstddef>    // for size_t
 #include <cstdint>    // for uint32_t, int32_t
 #include <memory>     // for allocator, unique_ptr, make_unique, shared_ptr
+#include <optional>   // for make_optional
 #include <utility>    // for move
 #include <vector>     // for vector
 
@@ -617,13 +618,17 @@ class QuantileHistMaker : public TreeUpdater {
       h_sample_out = sample_out.HostView();
     }
 
-    cpu_impl::Sampler sampler{*param};
+    auto sampler = std::make_optional<cpu_impl::Sampler>(ctx_, *param, h_gpair);
     for (auto tree_it = trees.begin(); tree_it != trees.end(); ++tree_it) {
       if (need_copy()) {
         // Copy gradient into buffer for sampling. This converts C-order to F-order.
         std::copy(linalg::cbegin(h_gpair), linalg::cend(h_gpair), linalg::begin(h_sample_out));
       }
-      sampler.Sample(ctx_, h_sample_out);
+      sampler->Sample(ctx_, h_sample_out);
+      if (tree_it + 1 == trees.end() && !in_gpair->HasValueGrad()) {
+        // Release per-row statistics before building the last (often only) tree.
+        sampler.reset();
+      }
       auto *h_out_position = &out_position[tree_it - trees.begin()];
       if ((*tree_it)->IsMultiTarget()) {
         UpdateTree(&monitor_, h_sample_out, p_mtimpl_.get(), p_fmat, param, h_out_position,
@@ -634,14 +639,14 @@ class QuantileHistMaker : public TreeUpdater {
 
       if (in_gpair->HasValueGrad()) {
         CHECK((*tree_it)->IsMultiTarget());
-        // Copy the value gradient and replay sampling from the original split gradient.
+        // Replay this tree's sample on the full-dimensional gradients.
         auto value_grad = linalg::Empty<GradientPair>(ctx_, in_gpair->value_gpair.Shape(0),
                                                       in_gpair->value_gpair.Shape(1));
         auto h_value_grad = value_grad.HostView();
         auto h_value_grad_in = in_gpair->value_gpair.HostView();
         std::copy(linalg::cbegin(h_value_grad_in), linalg::cend(h_value_grad_in),
                   linalg::begin(h_value_grad));
-        sampler.ApplySampling(ctx_, h_gpair, &value_grad);
+        sampler->ApplySampling(ctx_, h_value_grad);
         p_mtimpl_->FinalizeLeafWeights(value_grad, *tree_it);
       } else {
         (*tree_it)->FinalizeLeaves(param->learning_rate);

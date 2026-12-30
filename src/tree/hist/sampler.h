@@ -91,19 +91,21 @@ float CalculateThreshold(common::Span<float const> sorted_rag, common::Span<floa
 
 class Sampler {
  public:
-  explicit Sampler(TrainParam const& param)
-      : sampling_method_{param.sampling_method}, subsample_{param.subsample} {}
+  /** Prepare sampling for trees sharing the same unsampled split gradients. */
+  Sampler(Context const* ctx, TrainParam const& param, linalg::MatrixView<GradientPair const> split);
 
+  /** Draw a fresh sample on a copy of the original gradients, or in place for one tree. */
   void Sample(Context const* ctx, linalg::MatrixView<GradientPair> out);
-  /** Replay sampling on the value gradient using the original, unsampled split gradient. */
-  void ApplySampling(Context const* ctx, linalg::MatrixView<GradientPair const> split_gpair,
-                     linalg::Matrix<GradientPair>* value_gpair) const;
+  /** Replay the latest tree's sample on its full-dimensional value gradients. */
+  void ApplySampling(Context const* ctx, linalg::MatrixView<GradientPair> out) const;
 
  private:
-  int sampling_method_{TrainParam::kUniform};
-  float subsample_{1.0f};
-  bool is_sampling_{false};
-  // Scalar state used to replay sampling without caching per-row probabilities or masks.
+  int sampling_method_;
+  float subsample_;
+  bst_idx_t n_samples_;
+  bst_idx_t sample_rows_;
+  std::vector<float> reg_abs_grad_;
+  float threshold_{0.0f};
   std::uint64_t initial_seed_{0};
 };
 }  // namespace cpu_impl
