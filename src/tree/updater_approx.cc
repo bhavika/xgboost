@@ -250,7 +250,7 @@ class GlobalApproxUpdater : public TreeUpdater {
     *sampled = linalg::Empty<GradientPair>(ctx_, gpair->Size(), 1);
     auto in = gpair->HostView().Values();
     std::copy(in.data(), in.data() + in.size(), sampled->HostView().Values().data());
-    cpu_impl::Sampler sampler{param};
+    cpu_impl::Sampler sampler{ctx_, param, gpair->HostView()};
     sampler.Sample(ctx_, sampled->HostView());
   }
 

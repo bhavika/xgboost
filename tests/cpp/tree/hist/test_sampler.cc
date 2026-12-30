@@ -1,7 +1,7 @@
 /**
  * Copyright 2023-2026, XGBoost Contributors
  */
-#include "../test_sampler.h"  // VerifyApplySamplingMask
+#include "../test_sampler.h"  // CheckSamplingMask, CheckValueReweight
 
 #include <gtest/gtest.h>
 
@@ -43,7 +43,7 @@ void VerifySampling(float subsample, int sampling_method, bst_target_t n_targets
   param.UpdateAllowUnknown(Args{
       {"subsample", std::to_string(subsample)},
       {"sampling_method", sampling_method == TrainParam::kUniform ? "uniform" : "gradient_based"}});
-  Sampler sampler{param};
+  Sampler sampler{&ctx, param, h_gpair};
   sampler.Sample(&ctx, h_gpair);
 
   auto sum_sampled_gpair = sum_gradients();
@@ -81,8 +81,6 @@ TEST(CpuSampler, ZeroSampleRows) {
   linalg::Matrix<GradientPair> split_gpair{shape, ctx.Device()};
   auto h_split = split_gpair.HostView();
   std::fill(linalg::begin(h_split), linalg::end(h_split), GradientPair{1.0e20f, 1.0f});
-  linalg::Matrix<GradientPair> original_split{shape, ctx.Device()};
-  original_split.Data()->Copy(*split_gpair.Data());
 
   linalg::Matrix<GradientPair> value_gpair{shape, ctx.Device()};
   auto h_value = value_gpair.HostView();
@@ -90,9 +88,9 @@ TEST(CpuSampler, ZeroSampleRows) {
 
   TrainParam param;
   param.UpdateAllowUnknown(Args{{"subsample", "0"}, {"sampling_method", "gradient_based"}});
-  Sampler sampler{param};
-  sampler.Sample(&ctx, split_gpair.HostView());
-  sampler.ApplySampling(&ctx, original_split.HostView(), &value_gpair);
+  Sampler sampler{&ctx, param, h_split};
+  sampler.Sample(&ctx, h_split);
+  sampler.ApplySampling(&ctx, h_value);
 
   for (std::size_t i = 0; i < kRows; ++i) {
     EXPECT_EQ(h_split(i, 0), GradientPair{});
@@ -120,8 +118,8 @@ TEST(CpuSampler, ApplySampling) {
   auto h_split_init = split_gpair.HostView();
   std::copy(linalg::cbegin(h_split_init), linalg::cend(h_split_init),
             linalg::begin(h_split_before));
-  Sampler sampler{param};
-  sampler.Sample(&ctx, split_gpair.HostView());
+  Sampler sampler{&ctx, param, h_split_init};
+  sampler.Sample(&ctx, h_split_init);
 
   // Generate value gradient (more targets than split)
   std::size_t value_shape[2] = {n_samples, n_value_targets};
@@ -130,7 +128,7 @@ TEST(CpuSampler, ApplySampling) {
   linalg::Matrix<GradientPair> value_gpair_before{value_shape, ctx.Device()};
   value_gpair_before.Data()->Copy(*value_gpair.Data());
 
-  sampler.ApplySampling(&ctx, split_gpair_before.HostView(), &value_gpair);
+  sampler.ApplySampling(&ctx, value_gpair.HostView());
   CheckSamplingMask(split_gpair.HostView(), value_gpair.HostView(), kSubsample);
   auto h_value_before = value_gpair_before.HostView();
 
@@ -147,5 +145,55 @@ TEST(CpuSampler, ApplySampling) {
 
   CheckValueReweight(split_gpair.HostView(), h_value_before, h_value_after, reg_abs_grad,
                      threshold);
+}
+
+TEST(CpuSampler, ParallelTreeReplay) {
+  Context ctx;
+  Context reference;
+  ctx.Rng().seed(2026);
+  reference.Rng().seed(2026);
+  TrainParam param;
+  param.UpdateAllowUnknown(Args{{"subsample", "0.5"}, {"sampling_method", "gradient_based"}});
+
+  constexpr std::size_t kRows = 1024;
+  auto original = linalg::Empty<GradientPair>(&ctx, kRows, 1);
+  auto split = linalg::Empty<GradientPair>(&ctx, kRows, 1);
+  auto expected = linalg::Empty<GradientPair>(&ctx, kRows, 1);
+  auto value = linalg::Empty<GradientPair>(&ctx, kRows, 2);
+  auto input = original.HostView();
+  auto replay = value.HostView();
+  for (std::size_t i = 0; i < kRows; ++i) {
+    input(i, 0) = GradientPair{static_cast<float>(i % 7 + 1), 1.0f};
+  }
+
+  Sampler shared{&ctx, param, input};
+  std::vector<bool> previous(kRows);
+  for (int tree = 0; tree < 4; ++tree) {
+    split.Data()->Copy(*original.Data());
+    expected.Data()->Copy(*original.Data());
+    auto sampled = split.HostView();
+    auto ref = expected.HostView();
+    for (std::size_t i = 0; i < kRows; ++i) {
+      replay(i, 0) = input(i, 0);
+      replay(i, 1) = input(i, 0) * 2.0f;
+    }
+    Sampler fresh{&reference, param, ref};
+    fresh.Sample(&reference, ref);
+    shared.Sample(&ctx, sampled);
+    shared.ApplySampling(&ctx, replay);
+
+    bool changed = false;
+    for (std::size_t i = 0; i < kRows; ++i) {
+      EXPECT_EQ(sampled(i, 0), ref(i, 0));
+      EXPECT_EQ(replay(i, 0), ref(i, 0));
+      EXPECT_EQ(replay(i, 1), ref(i, 0) * 2.0f);
+      bool selected = sampled(i, 0).GetHess() != 0.0f;
+      changed |= previous[i] != selected;
+      previous[i] = selected;
+    }
+    if (tree != 0) {
+      EXPECT_TRUE(changed);
+    }
+  }
 }
 }  // namespace xgboost::tree::cpu_impl

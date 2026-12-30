@@ -37,10 +37,9 @@ void ParallelSampling(Context const* ctx, bst_idx_t n_samples, std::uint64_t ini
 
 namespace {
 [[nodiscard]] float CalcSamplingInfo(Context const* ctx,
-                                     linalg::MatrixView<GradientPair const> gpairs, float subsample,
-                                     std::vector<float>* p_reg_abs_grad) {
+                                     linalg::MatrixView<GradientPair const> gpairs,
+                                     bst_idx_t sample_rows, std::vector<float>* p_reg_abs_grad) {
   std::size_t n_samples = gpairs.Shape(0);
-  std::size_t sample_rows = static_cast<std::size_t>(n_samples * subsample);
 
   std::vector<float> thresholds;
   *p_reg_abs_grad = CalcRegAbsGrad(ctx, gpairs, &thresholds);
@@ -83,20 +82,6 @@ void GradientBasedSampling(Context const* ctx, linalg::MatrixView<GradientPair> 
   auto apply = [&](std::size_t i, float p, bool is_sampled) {
     for (std::size_t t = 0; t < n_targets; ++t) {
       gpairs(i, t) = is_sampled ? RescaleGrad(p, gpairs(i, t)) : GradientPair{};
-    }
-  };
-  ForEachGradientSample(ctx, n_samples, reg_abs_grad, threshold, initial_seed, apply);
-}
-
-void ApplyMvsWeights(Context const* ctx, linalg::Matrix<GradientPair>* value_gpair,
-                     common::Span<float const> reg_abs_grad, float threshold,
-                     std::uint64_t initial_seed) {
-  auto h_value = value_gpair->HostView();
-  auto n_samples = h_value.Shape(0);
-  auto n_targets = h_value.Shape(1);
-  auto apply = [&](std::size_t i, float p, bool is_sampled) {
-    for (bst_target_t t = 0; t < n_targets; ++t) {
-      h_value(i, t) = is_sampled ? RescaleGrad(p, h_value(i, t)) : GradientPair{};
     }
   };
   ForEachGradientSample(ctx, n_samples, reg_abs_grad, threshold, initial_seed, apply);
@@ -189,58 +174,42 @@ float CalculateThreshold(common::Span<float const> sorted_rag, common::Span<floa
   return grad_csum.back() / sample_rows;
 }
 
+Sampler::Sampler(Context const* ctx, TrainParam const& param,
+                 linalg::MatrixView<GradientPair const> split)
+    : sampling_method_{param.sampling_method},
+      subsample_{param.subsample},
+      n_samples_{split.Shape(0)},
+      sample_rows_{static_cast<bst_idx_t>(n_samples_ * subsample_)} {
+  if (sampling_method_ == TrainParam::kGradientBased && sample_rows_ > 0 &&
+      sample_rows_ < n_samples_) {
+    threshold_ = CalcSamplingInfo(ctx, split, sample_rows_, &reg_abs_grad_);
+  }
+}
+
 void Sampler::Sample(Context const* ctx, linalg::MatrixView<GradientPair> out) {
   CHECK(out.Contiguous());
-  std::size_t n_samples = out.Shape(0);
-  std::size_t sample_rows = static_cast<std::size_t>(n_samples * subsample_);
-  if (sample_rows >= n_samples || n_samples == 0) {
-    is_sampling_ = false;
+  if (sample_rows_ < n_samples_) {
+    initial_seed_ = ctx->Rng()();
+  }
+  this->ApplySampling(ctx, out);
+}
+
+void Sampler::ApplySampling(Context const* ctx, linalg::MatrixView<GradientPair> out) const {
+  CHECK_EQ(n_samples_, out.Shape(0));
+  if (sample_rows_ >= n_samples_) {
     return;
   }
-  is_sampling_ = true;
-  initial_seed_ = ctx->Rng()();
-
   switch (sampling_method_) {
     case TrainParam::kUniform:
       UniformSample(ctx, out, subsample_, initial_seed_);
       break;
-    case TrainParam::kGradientBased: {
-      if (sample_rows == 0) {
+    case TrainParam::kGradientBased:
+      if (sample_rows_ == 0) {
         ZeroGradientPairs(out);
-        break;
+      } else {
+        GradientBasedSampling(ctx, out, reg_abs_grad_, threshold_, initial_seed_);
       }
-      std::vector<float> reg_abs_grad;
-      auto threshold = CalcSamplingInfo(ctx, out, subsample_, &reg_abs_grad);
-      GradientBasedSampling(ctx, out, common::Span{reg_abs_grad}, threshold, initial_seed_);
       break;
-    }
-    default:
-      LOG(FATAL) << "Unknown sampling method: " << sampling_method_;
-  }
-}
-
-void Sampler::ApplySampling(Context const* ctx, linalg::MatrixView<GradientPair const> split_gpair,
-                            linalg::Matrix<GradientPair>* value_gpair) const {
-  if (!is_sampling_) {
-    return;
-  }
-  CHECK_EQ(split_gpair.Shape(0), value_gpair->Shape(0));
-  switch (sampling_method_) {
-    case TrainParam::kUniform: {
-      UniformSample(ctx, value_gpair->HostView(), subsample_, initial_seed_);
-      break;
-    }
-    case TrainParam::kGradientBased: {
-      auto sample_rows = static_cast<std::size_t>(split_gpair.Shape(0) * subsample_);
-      if (sample_rows == 0) {
-        ZeroGradientPairs(value_gpair->HostView());
-        break;
-      }
-      std::vector<float> reg_abs_grad;
-      auto threshold = CalcSamplingInfo(ctx, split_gpair, subsample_, &reg_abs_grad);
-      ApplyMvsWeights(ctx, value_gpair, reg_abs_grad, threshold, initial_seed_);
-      break;
-    }
     default:
       LOG(FATAL) << "Unknown sampling method: " << sampling_method_;
   }
